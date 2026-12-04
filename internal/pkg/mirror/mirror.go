@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/distribution/reference"
+	"github.com/docker/distribution/registry/api/errcode"
 	"go.podman.io/common/pkg/retry"
 	"go.podman.io/image/v5/copy"
 	"go.podman.io/image/v5/docker"
@@ -200,9 +203,13 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 		}
 	}
 
-	//nolint:wrapcheck // context will be added by the calling function
-	return retry.IfNecessary(ctx, func() error {
-		manifestBytes, err := o.mc.CopyImage(ctx, policyContext, destRef, srcRef, co)
+	copyImage := func() error {
+		// A fresh timeout per attempt. The previous timeout was created once
+		// in the batch worker, so a DeadlineExceeded left every retry using
+		// an already-expired context and none of them ran.
+		copyCtx, cancel := contextForAttempt(ctx, opts.AttemptTimeout)
+		defer cancel()
+		manifestBytes, err := o.mc.CopyImage(copyCtx, policyContext, destRef, srcRef, co)
 		if err != nil {
 			return err
 		}
@@ -216,19 +223,96 @@ func (o *Mirror) copy(ctx context.Context, src, dest string, opts *CopyOptions) 
 			}
 		}
 		return nil
+	}
+
+	//nolint:wrapcheck // context will be added by the calling function
+	return retry.IfNecessary(ctx, func() error {
+		err := copyImage()
+		if err == nil || co.RemoveSignatures {
+			return err
+		}
+		// Repair an expired destination .sig tag before the classifier sees
+		// the error. Re-reading the same tag cannot succeed, and containers/common
+		// treats errcode UNKNOWN as retryable, so this would otherwise burn the
+		// whole --retry-times budget.
+		return repairExpiredSigstoreTag(o, ctx, src, dest, sourceCtx, destinationCtx, opts, copyImage, err)
 	}, retryOptionsFrom(opts))
 }
+
+// contextForAttempt bounds one copy attempt. A non-positive timeout keeps the
+// parent context, whose cancellation still aborts the attempt.
+func contextForAttempt(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if timeout <= 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, timeout)
+}
+
+// maxUnauthorizedRetries bounds blob-upload 401s on the default classifier
+// path. A rejected username/password is not included: that failure does not
+// improve with repetition. An explicit --retry-times bypasses this cap.
+const maxUnauthorizedRetries = 2
 
 // retryOptionsFrom returns a copy of the caller's retry options with oc-mirror's
 // error classification installed. The copy matters: opts.RetryOpts is shared
 // across all images and must not be mutated.
+//
+// Two independent controls:
+//   - the classifier (IsErrorRetryable) decides which errors consume the
+//     default budget of 5;
+//   - RetryAllErrors, set only when --retry-times is present on the command
+//     line, replaces that classifier. --retry-times=20 then means twenty
+//     attempts at every copy error except context.Canceled.
+
 func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 	var ro retry.Options
-	if opts.RetryOpts != nil {
+	if opts != nil && opts.RetryOpts != nil {
 		ro = *opts.RetryOpts
 	}
-	ro.IsErrorRetryable = IsErrorRetryable
+	// An explicit --retry-times is a budget, not a hint. It replaces the
+	// classifier, including the 401 cap below. context.Canceled is the
+	// exception so an interrupt still stops the process.
+	if opts != nil && opts.RetryAllErrors {
+		ro.IsErrorRetryable = retryEveryError
+		return &ro
+	}
+	// The counter lives in this closure because retryOptionsFrom is called
+	// once per image. A counter inside IsErrorRetryable would be shared,
+	// racy, and would exhaust the cap across unrelated images.
+	unauthorizedRetries := 0
+	ro.IsErrorRetryable = func(err error) bool {
+		if isCredentialRejection(err) {
+			return false
+		}
+		if isRegistryUnauthorized(err) {
+			if unauthorizedRetries >= maxUnauthorizedRetries {
+				return false
+			}
+			unauthorizedRetries++
+			return true
+		}
+		return IsErrorRetryable(err)
+	}
 	return &ro
+}
+
+// retryEveryError honors an explicit --retry-times. The retry loop also
+// returns when the context is done, so a canceled parent still wins.
+func retryEveryError(err error) bool {
+	return err != nil && !errors.Is(err, context.Canceled)
+}
+
+func isCredentialRejection(err error) bool {
+	var creds docker.ErrUnauthorizedForCredentials
+	return errors.As(err, &creds)
+}
+
+func isRegistryUnauthorized(err error) bool {
+	var ec errcode.ErrorCoder
+	if !errors.As(err, &ec) {
+		return false
+	}
+	return ec.ErrorCode() == errcode.ErrorCodeUnauthorized
 }
 
 // IsErrorRetryable is a custom implementation that extends
@@ -237,6 +321,7 @@ func retryOptionsFrom(opts *CopyOptions) *retry.Options {
 // package qualifier keeps the two distinct, so there is no conflict.
 func IsErrorRetryable(err error) bool {
 	var httpError docker.UnexpectedHTTPStatusError
+	var dnsError *net.DNSError
 	switch {
 	case err == nil:
 		return false
@@ -244,6 +329,22 @@ func IsErrorRetryable(err error) bool {
 		return true
 	case errors.Is(err, context.Canceled):
 		return false
+	case errors.Is(err, errExpiredSignature), isExpiredSigstoreTagError(err):
+		// An expired .sig tag is repaired inside the copy attempt. Retrying
+		// the raw registry error only re-reads the same dead tag.
+		return false
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		// A truncated network stream is reported as io.ErrUnexpectedEOF.
+		// containers/image tries to reconnect the blob body, but when that
+		// reconnect also fails the error reaches us. Retrying the whole image
+		// copy is safe and lets transient CDN/proxy failures recover.
+		return true
+	case errors.As(err, &dnsError):
+		// SERVFAIL ("server misbehaving") and DNS timeouts set IsTemporary
+		// or IsTimeout. containers/common only checks Timeout() and then
+		// unwraps, which drops the temporary flag. NXDOMAIN is neither and
+		// is not retried.
+		return dnsError.IsTemporary || dnsError.IsTimeout
 	case errors.Is(err, docker.ErrTooManyRequests):
 		// Bare 429 sentinel from httpResponseToError; retryable by neither this
 		// switch nor go.podman.io/common.

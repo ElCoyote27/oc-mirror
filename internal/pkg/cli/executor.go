@@ -191,6 +191,7 @@ func NewMirrorCmd(log clog.PluggableLoggerInterface) *cobra.Command {
 		SrcImage:            srcOpts,
 		DestImage:           destOpts,
 		RetryOpts:           retryOpts,
+		Log:                 log,
 		Dev:                 false,
 		ParallelLayerImages: maxParallelLayerDownloads,
 	}
@@ -212,6 +213,10 @@ func NewMirrorCmd(log clog.PluggableLoggerInterface) *cobra.Command {
 		SilenceErrors: true,
 		SilenceUsage:  false,
 		PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
+			// --retry-times is a budget the operator asked for. When the flag is
+			// present on the command line, that budget applies to every copy error
+			// except context.Canceled. The default of 5 keeps the built-in classifier.
+			opts.RetryAllErrors = cmd.Flags().Changed("retry-times")
 			return ex.setupEnvironment()
 		},
 		PreRun: func(cmd *cobra.Command, args []string) {

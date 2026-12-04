@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	imgspecv1 "github.com/opencontainers/image-spec/specs-go/v1"
+	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
@@ -64,11 +65,16 @@ type GlobalOptions struct {
 }
 
 type CopyOptions struct {
-	Global                   *GlobalOptions
-	DeprecatedTLSVerify      *DeprecatedTLSVerifyOption
-	SrcImage                 *imageOptions
-	DestImage                *imageDestOptions
-	RetryOpts                *retry.Options
+	Global              *GlobalOptions
+	DeprecatedTLSVerify *DeprecatedTLSVerifyOption
+	SrcImage            *imageOptions
+	DestImage           *imageDestOptions
+	RetryOpts           *retry.Options
+	// RetryAllErrors is set when --retry-times is passed on the command line.
+	// That budget then applies to every copy error except context.Canceled.
+	RetryAllErrors bool
+	// Log records signature-tag repair. Nil stays quiet.
+	Log                      clog.PluggableLoggerInterface
 	AdditionalTags           []string  // For docker-archive: destinations, in addition to the name:tag specified as destination, also add these
 	RemoveSignatures         bool      // Do not copy signatures from the source image
 	RemoveOciArtifacts       string    // Empty disables removal; "all" excludes supported artifact children before copying
@@ -93,9 +99,10 @@ type CopyOptions struct {
 	UUID                     uuid.UUID // set uuid
 	ImageType                string    // release, catalog-operator, additionalImage
 	Stdout                   io.Writer
-	ParallelLayerImages      uint   // number of image layers to copy/delete concurrently
-	ParallelImages           uint   // number of images to copy/delete concurrently
-	Function                 string // copy or delete (default is copy)
+	ParallelLayerImages      uint          // number of image layers to copy/delete concurrently
+	ParallelImages           uint          // number of images to copy/delete concurrently
+	AttemptTimeout           time.Duration // timeout for each copy attempt; 0 disables the per-attempt timeout
+	Function                 string        // copy or delete (default is copy)
 	LocalStorageFQDN         string
 	RootlessStoragePath      string // used to override the container rootlesss storage path (usually set in /etc/containers/storage.conf)
 }
@@ -275,7 +282,7 @@ func ImageSrcFlags(global *GlobalOptions, shared *SharedImageOptions, deprecated
 func RetryFlags() (pflag.FlagSet, *retry.Options) {
 	opts := retry.Options{}
 	fs := pflag.FlagSet{}
-	fs.IntVar(&opts.MaxRetry, "retry-times", 5, "the number of times to possibly retry")
+	fs.IntVar(&opts.MaxRetry, "retry-times", 5, "number of times to retry an image copy. When set explicitly, every error is retried except context.Canceled. When omitted, the default of 5 keeps the built-in classification of which errors are retryable")
 	fs.DurationVar(&opts.Delay, "retry-delay", 0, "delay between 2 retries (default 0 uses exponential backoff, set value uses constant delay)")
 	return fs, &opts
 }

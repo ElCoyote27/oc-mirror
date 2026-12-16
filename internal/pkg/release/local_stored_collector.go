@@ -720,13 +720,36 @@ func (o LocalStorageCollector) handleGraphImage(ctx context.Context) (v2alpha1.C
 		}
 
 	} else {
+		// OCPBUGS-159720 - CreateGraphImage() pushes to destinationRegistry(), which is the real
+		// destination in mirror-to-mirror and disk-to-mirror. It does so during collection, i.e.
+		// outside the copy phase, so --dry-run, --retry-times and --image-timeout do not reach it.
+		// Until the graph image is queued as a copy like every other image, a dry run must not
+		// build or push it : report the copy it would plan instead.
+		graphImgRef := consts.DockerProtocol + filepath.Join(o.destinationRegistry(), graphImageName) + ":latest"
+		if o.Opts.IsDryRun {
+			o.Log.Warn(collectorPrefix+"dry-run : graph image not built, it would be copied to %s", graphImgRef)
+			return v2alpha1.CopyImageSchema{
+				Source:      graphImgRef,
+				Destination: graphImgRef,
+				Origin:      graphImgRef,
+				Type:        v2alpha1.TypeCincinnatiGraph,
+			}, nil
+		}
+
 		// TODO: pass o.getPlatformFilters() to CreateGraphImage so the graph image is built
 		// only for the requested architectures. Tracked as a separate PR.
-		graphImgRef, err := o.CreateGraphImage(ctx, graphURL)
+		pushedRef, err := o.CreateGraphImage(ctx, graphURL)
 		if err != nil {
-			return v2alpha1.CopyImageSchema{}, err
+			// OCPBUGS-159720 - this is the one push of the whole run that has neither retry nor
+			// timeout coverage, so a single transient registry or API error used to abort the
+			// imageset with nothing mirrored. The graph image only feeds update graphs on a
+			// restricted-network cluster : warn and let the rest of the imageset be produced.
+			o.Log.Warn(collectorPrefix+"graph image not mirrored: %v", err)
+			o.Log.Warn(collectorPrefix+"%s is missing from this imageset : rerun it, or set UPDATE_URL_OVERRIDE to use a local graph data archive", graphImageName)
+			return v2alpha1.CopyImageSchema{}, nil
 		}
-		o.Log.Debug(collectorPrefix + "graph image created and pushed to cache.")
+		graphImgRef = pushedRef
+		o.Log.Debug(collectorPrefix+"graph image created and pushed to %s.", graphImgRef)
 		// still add the graph image to the `allImages` so that we later can add it in the tar.gz archive
 		// or copied to the destination registry (case of mirror to mirror)
 		graphCopy := v2alpha1.CopyImageSchema{

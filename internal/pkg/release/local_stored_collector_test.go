@@ -408,6 +408,8 @@ func TestHandleGraphImage(t *testing.T) {
 		updateURLOverride string
 		imageInCache      bool
 		imageInWorkingDir bool
+		dryRun            bool
+		builderFails      bool
 		expectedError     bool
 		expectedGraphCopy v2alpha1.CopyImageSchema
 	}
@@ -439,6 +441,36 @@ func TestHandleGraphImage(t *testing.T) {
 				Origin:      consts.DockerProtocol + "localhost:9999/openshift/graph-image:latest",
 				Type:        v2alpha1.TypeCincinnatiGraph,
 			},
+		},
+		// OCPBUGS-159720 - the graph image used to be built and pushed during collection,
+		// straight to the destination: --dry-run wrote to it, and a failing push aborted
+		// the whole imageset. The builder fails in both cases below, so a planned copy
+		// proves nothing was built nor pushed.
+		{
+			name:              "M2M - no UPDATE_URL_OVERRIDE - dry-run: should plan the copy without building it",
+			mode:              mirror.MirrorToMirror,
+			updateURLOverride: "",
+			imageInCache:      false,
+			imageInWorkingDir: false,
+			dryRun:            true,
+			builderFails:      true,
+			expectedError:     false,
+			expectedGraphCopy: v2alpha1.CopyImageSchema{
+				Source:      consts.DockerProtocol + "mymirror/openshift/graph-image:latest",
+				Destination: consts.DockerProtocol + "mymirror/openshift/graph-image:latest",
+				Origin:      consts.DockerProtocol + "mymirror/openshift/graph-image:latest",
+				Type:        v2alpha1.TypeCincinnatiGraph,
+			},
+		},
+		{
+			name:              "M2M - no UPDATE_URL_OVERRIDE - build fails: should skip the graph image instead of failing",
+			mode:              mirror.MirrorToMirror,
+			updateURLOverride: "",
+			imageInCache:      false,
+			imageInWorkingDir: false,
+			builderFails:      true,
+			expectedError:     false,
+			expectedGraphCopy: v2alpha1.CopyImageSchema{},
 		},
 		{
 			name:              "M2M - UPDATE_URL_OVERRIDE - image in cache: should pass",
@@ -537,6 +569,7 @@ func TestHandleGraphImage(t *testing.T) {
 				RetryOpts:           retryOpts,
 				Dev:                 false,
 				Mode:                testCase.mode,
+				IsDryRun:            testCase.dryRun,
 			}
 
 			if testCase.mode == mirror.MirrorToDisk {
@@ -569,7 +602,7 @@ func TestHandleGraphImage(t *testing.T) {
 				Opts:             copyOpts,
 				Manifest:         manifestMock,
 				LocalStorageFQDN: "localhost:9999",
-				ImageBuilder:     &mockImageBuilder{},
+				ImageBuilder:     &mockImageBuilder{Fail: testCase.builderFails},
 				LogsDir:          "/tmp/",
 			}
 			graphImage, err := ex.handleGraphImage(context.Background())

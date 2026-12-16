@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"path"
+	"sort"
 	"strings"
 
 	"go.podman.io/image/v5/types"
@@ -247,6 +248,11 @@ func (o OperatorCollector) prepareM2DCopyBatch(images map[string][]v2alpha1.Rela
 			if img.Image == "" {
 				continue
 			}
+			// OCPBUGS-159751 - the tag+digest warning below is emitted while the copy
+			// is built, so warn once per image by skipping duplicates first.
+			if _, found := alreadyIncluded[img.Image]; found {
+				continue
+			}
 			imgSpec, err := image.ParseRef(img.Image)
 			if err != nil {
 				// OCPBUGS-33081 - skip if parse error (i.e semver and other)
@@ -312,6 +318,12 @@ func (o OperatorCollector) dispatchImagesForM2M(images map[string][]v2alpha1.Rel
 			if img.Image == "" { // OCPBUGS-31622 skipping empty related images
 				continue
 			}
+			// OCPBUGS-159751 - dispatch() warns while it builds the copy list, so an
+			// image shared by several bundles warned several times and was dropped
+			// only afterwards. Skip images already queued, before dispatching.
+			if _, found := alreadyIncluded[img.Image]; found {
+				continue
+			}
 			var copies []v2alpha1.CopyImageSchema
 			var err error
 			switch img.Type {
@@ -341,13 +353,41 @@ func (o OperatorCollector) dispatchImagesForM2M(images map[string][]v2alpha1.Rel
 				}
 			}
 
-			if _, found := alreadyIncluded[img.Image]; !found {
-				result = append(result, copies...)
-				alreadyIncluded[img.Image] = struct{}{}
-			}
+			result = append(result, copies...)
+			alreadyIncluded[img.Image] = struct{}{}
 		}
 	}
+	// OCPBUGS-159729 - tag+digest references all push to the human tag, so several
+	// digests of one repo:tag land on the same destination. Say it once per
+	// destination instead of leaving the overwrite invisible.
+	for _, report := range sharedDestinations(result) {
+		o.Log.Warn("%s", collectorPrefix+report)
+	}
 	return result, nil
+}
+
+// sharedDestinations reports, once per destination, those that receive more than one
+// source. tag+digest references (OCPBUGS-33196, OCPBUGS-37867) are pulled by digest
+// but pushed under the human tag, so every digest of one repo:tag lands on the same
+// destination tag and its final value is whichever copy finishes last. Without this
+// the overwrite is invisible unless mapping.txt is diffed (OCPBUGS-159729).
+func sharedDestinations(copies []v2alpha1.CopyImageSchema) []string {
+	sourcesByDestination := map[string]map[string]struct{}{}
+	for _, copyImage := range copies {
+		if _, found := sourcesByDestination[copyImage.Destination]; !found {
+			sourcesByDestination[copyImage.Destination] = map[string]struct{}{}
+		}
+		sourcesByDestination[copyImage.Destination][copyImage.Source] = struct{}{}
+	}
+	reports := []string{}
+	for destination, sources := range sourcesByDestination {
+		if len(sources) > 1 {
+			reports = append(reports, fmt.Sprintf("%d different sources are mirrored to %s : that tag points at whichever copy finishes last", len(sources), destination))
+		}
+	}
+	// map order is random, keep the log stable
+	sort.Strings(reports)
+	return reports
 }
 
 type OtherImageDispatcher struct {
@@ -372,9 +412,11 @@ func (d OtherImageDispatcher) dispatch(img v2alpha1.RelatedImage) ([]v2alpha1.Co
 		dest = dest + ":" + latestTag
 	// OCPBUGS-33196/37867 - tag+digest (M2M): pull by digest, keep the human tag at dest.
 	case imgSpec.IsImageByTagAndDigest():
-		d.log.Warn(collectorPrefix+"%s has both tag and digest : using digest to pull, but tag only for mirroring", imgSpec.Reference)
 		src = imgSpec.Transport + strings.Join([]string{imgSpec.Domain, imgSpec.PathComponent}, "/") + "@" + imgSpec.Algorithm + ":" + imgSpec.Digest
 		dest = dest + ":" + imgSpec.DestinationTag()
+		// OCPBUGS-159729 - name the destination too: that tag is the part shared by
+		// every digest of this repo:tag, and it is what an operator needs to see.
+		d.log.Warn(collectorPrefix+"%s has both tag and digest : using digest to pull, but tag only for mirroring as %s", imgSpec.Reference, dest)
 	default:
 		// tag-only and digest-only: DestinationTag falls back to the digest when untagged.
 		dest = dest + ":" + imgSpec.DestinationTag()

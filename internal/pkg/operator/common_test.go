@@ -1,13 +1,16 @@
 package operator
 
 import (
+	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/openshift/oc-mirror/v2/internal/pkg/api/v2alpha1"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/consts"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	clog "github.com/openshift/oc-mirror/v2/internal/pkg/log"
 	"github.com/openshift/oc-mirror/v2/internal/pkg/mirror"
@@ -639,4 +642,69 @@ func TestOperatorCollector(t *testing.T) {
 			assert.Empty(t, ref)
 		})
 	})
+}
+
+// countingLogger keeps every warning so a test can count them.
+type countingLogger struct {
+	warnings []string
+}
+
+func (l *countingLogger) Error(msg string, val ...interface{}) {}
+func (l *countingLogger) Info(msg string, val ...interface{})  {}
+func (l *countingLogger) Debug(msg string, val ...interface{}) {}
+func (l *countingLogger) Trace(msg string, val ...interface{}) {}
+func (l *countingLogger) Level(level string)                   {}
+func (l *countingLogger) GetLevel() string                     { return "trace" }
+func (l *countingLogger) Warn(msg string, val ...interface{}) {
+	l.warnings = append(l.warnings, fmt.Sprintf(msg, val...))
+}
+
+func (l *countingLogger) countWarning(needle string) int {
+	found := 0
+	for _, warning := range l.warnings {
+		if strings.Contains(warning, needle) {
+			found++
+		}
+	}
+	return found
+}
+
+// OCPBUGS-159751 - an image referenced by several bundles used to warn once per
+// reference, because dispatch() warns while building the copy and the caller drops
+// the duplicate only afterwards.
+func TestDispatchImagesForM2MWarnsOncePerSharedImage(t *testing.T) {
+	log := &countingLogger{}
+	collector := OperatorCollector{
+		Log:              log,
+		LocalStorageFQDN: "localhost:5000",
+		Opts:             mirror.CopyOptions{Destination: "docker://mirror.example.com/ocp4"},
+	}
+	shared := "registry.redhat.io/rhel8/postgresql-15:1@sha256:" + strings.Repeat("a", 64)
+	second := "registry.redhat.io/rhel8/postgresql-15:1@sha256:" + strings.Repeat("b", 64)
+	unique := "registry.redhat.io/rhel8/redis-6:1@sha256:" + strings.Repeat("c", 64)
+	images := map[string][]v2alpha1.RelatedImage{
+		"bundle-a": {{Image: shared, Type: v2alpha1.TypeGeneric}, {Image: unique, Type: v2alpha1.TypeGeneric}},
+		"bundle-b": {{Image: shared, Type: v2alpha1.TypeGeneric}, {Image: second, Type: v2alpha1.TypeGeneric}},
+	}
+
+	copies, err := collector.dispatchImagesForM2M(images)
+	require.NoError(t, err)
+	require.Len(t, copies, 3, "one copy per distinct reference")
+
+	assert.Equal(t, 3, log.countWarning("has both tag and digest"),
+		"one warning per distinct image, not one per bundle that references it")
+}
+
+// OCPBUGS-159729 - both postgresql digests above are pushed under the same human
+// tag. The collapse has to be reported once, naming that destination.
+func TestSharedDestinationsReportsCollapsedTagDigestTargets(t *testing.T) {
+	sharedDestination := "docker://mirror.example.com/ocp4/rhel8/postgresql-15:1"
+	reports := sharedDestinations([]v2alpha1.CopyImageSchema{
+		{Source: "docker://registry.redhat.io/rhel8/postgresql-15@sha256:" + strings.Repeat("a", 64), Destination: sharedDestination},
+		{Source: "docker://registry.redhat.io/rhel8/postgresql-15@sha256:" + strings.Repeat("b", 64), Destination: sharedDestination},
+		{Source: "docker://registry.redhat.io/rhel8/redis-6@sha256:" + strings.Repeat("c", 64), Destination: "docker://mirror.example.com/ocp4/rhel8/redis-6:1"},
+	})
+
+	require.Len(t, reports, 1, "only the destination fed by several sources is reported")
+	assert.Contains(t, reports[0], "2 different sources are mirrored to "+sharedDestination)
 }
